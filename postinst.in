@@ -1,4 +1,30 @@
 #!/bin/bash
 
-setcap cap_net_raw+ep ${CMAKE_INSTALL_BINDIR}/motor_util
-setcap cap_net_raw+ep ${CMAKE_INSTALL_BINDIR}/eth2vcan
+# Lets motor_util and eth2vcan open raw sockets (CAN, ethernet) without root, and
+# motor_util's realtime threads (trajectory, read --text, time_sync) have realtime
+# scheduling (cap_sys_nice: SCHED_DEADLINE, SCHED_FIFO) and lock their memory
+# (cap_ipc_lock: mlockall beyond the limit on locked memory).
+# Not every build installs both programs, and a missing capability is not a reason to
+# leave the package half installed.
+set_capabilities() {
+    path=@CPACK_PACKAGING_INSTALL_PREFIX@/@CMAKE_INSTALL_BINDIR@/$1
+    if [ -e "$path" ]; then
+        setcap "$2+ep" "$path" || echo "motor-realtime: could not set $2 on $path" >&2
+    fi
+}
+set_capabilities motor_util cap_net_raw,cap_sys_nice,cap_ipc_lock
+set_capabilities eth2vcan cap_net_raw
+
+# Ubuntu's crash reporter (apport) opens a dialog when a program of a package ends by
+# a signal. Not for these, which are run from a terminal and have said what was wrong:
+# their paths go in the list of programs that apport ignores. Where that list is
+# depends on the version of apport; postrm takes the file away again.
+for list in /etc/apport/report-ignore /etc/apport/blacklist.d; do
+    if [ -d $list ]; then
+        for program in motor_util eth2vcan motor_usbmon; do
+            echo @CPACK_PACKAGING_INSTALL_PREFIX@/@CMAKE_INSTALL_BINDIR@/$program
+        done > $list/motor-realtime
+        break
+    fi
+done
+exit 0

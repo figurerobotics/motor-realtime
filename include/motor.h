@@ -20,22 +20,74 @@
 #include "motor_messages.h"
 #include <time.h>
 #include "motor_util_fun.h"
+#include <atomic>
 #include <vector>
 #include <map>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <string>
 
 namespace obot {
 
+// A lock that programs share by its name: a System V semaphore, which the kernel gives
+// to those that wait in the order they came and takes back from a program that ends.
+// Also between the threads of one program.
+class NamedLock {
+ public:
+    explicit NamedLock(const std::string& name);
+    NamedLock(const NamedLock&) = delete;
+    NamedLock& operator=(const NamedLock&) = delete;
+    // Waits its turn. False without the lock: another program has kept it for longer
+    // than wait (it is stopped), which is said once. From then on lock() does not wait,
+    // until it finds the lock free again.
+    bool lock(std::chrono::milliseconds wait = std::chrono::seconds(1));
+    void unlock();
+    // To keep, for a program's own use of something: taken if it is free, never waited for.
+    bool try_lock();
+    // Whether another program has it, and which.
+    bool locked_by_other(pid_t* pid = nullptr) const;
+    const std::string& name() const { return name_; }
+    // of its semaphore, as ipcs -s shows it
+    static key_t key(const std::string& name);
+
+    // locked for as long as this lives; nothing with no lock
+    class Guard {
+     public:
+        explicit Guard(NamedLock* lock) :
+            lock_(lock != nullptr && lock->lock() ? lock : nullptr) {}
+        ~Guard() {
+            if (lock_ != nullptr) {
+                lock_->unlock();
+            }
+        }
+        Guard(const Guard&) = delete;
+        Guard& operator=(const Guard&) = delete;
+        bool locked() const { return lock_ != nullptr; }
+
+     private:
+        NamedLock* lock_;
+    };
+
+ private:
+    bool take(const struct timespec* limit);
+    std::string name_;
+    // atomic: one NamedLock is also the lock between the threads of a program
+    mutable std::atomic<int> id_{-1};
+    std::atomic<bool> waits_{true};
+};
+
+// The text api of a motor. A transport gives the packet and lock functions below, and
+// exchange() and read_response() are the same for all of them.
 class TextFile {
  public:
     virtual ~TextFile();
     virtual void flush() {}
-    virtual ssize_t read(char * /* data */, unsigned int /* length */) { return 0; }
-    virtual ssize_t write(const char * /* data */, unsigned int /* length */) { return 0; }
-    virtual ssize_t writeread(const char * /* *data_out */, unsigned int /* length_out */, char * /* data_in */, unsigned int /* length_in */) { return 0; }
+    virtual ssize_t read(char* /* data */, unsigned int /* length */) { return 0; }
+    virtual ssize_t write(const char* /* data */, unsigned int /* length */) { return 0; }
+    virtual ssize_t writeread(const char* /* *data_out */, unsigned int /* length_out */, char* /* data_in */, unsigned int /* length_in */) { return 0; }
     std::string writeread(const std::string str) {
-        char str_in[MAX_API_LONG_DATA_SIZE+1]; // 3x for some long packets
+        char str_in[MAX_API_LONG_DATA_SIZE + 1]; // 3x for some long packets
         ssize_t s = writeread(str.c_str(), str.size(), str_in, MAX_API_LONG_DATA_SIZE);
         if (s < 0) {
             throw RuntimeException("text writeread failure " + std::to_string(errno) + ": " + strerror(errno));
@@ -44,26 +96,57 @@ class TextFile {
         std::string s_out(str_in, s);
         return s_out;
     }
+
+ protected:
+    virtual ssize_t write_packet(const char* /* data */, unsigned int /* length */) { return 0; }
+    // The count, or 0 or negative without a packet. continued: a later packet of a long answer.
+    virtual ssize_t read_packet(char* /* data */, unsigned int /* length */, unsigned int /* more_timeout_ms */, bool /* continued */) { return 0; }
+    // An exchange takes exchange_lock_, if the transport has set one, and then flush()es
+    // what other programs left, unless flush_after_lock_ is false. (udp has its own.)
+    virtual void lock_exchange();
+    virtual void unlock_exchange();
+    NamedLock* exchange_lock_ = nullptr;
+    bool flush_after_lock_ = true;
+
+    // The motor's answer, its control packets followed (APIControlPacket). -EINVAL if it
+    // does not fit in length or a packet is missing.
+    ssize_t read_response(char* data, unsigned int length, unsigned int more_timeout_ms = 0);
+    // A request and its answer, under the lock. A request of more than
+    // max_packet_size() goes in packets, see long_exchange().
+    ssize_t exchange(const char* data_out, unsigned int length_out, char* data_in, unsigned int length_in);
+    // what write_packet() sends and the firmware takes as one packet
+    virtual unsigned int max_packet_size() const { return MAX_CAN_DATA_SIZE; }
+    // false: read_response() is one read_packet()
+    bool control_packets_ = true;
+
+ private:
+    ssize_t long_exchange(const char* data_out, unsigned int length_out, char* data_in, unsigned int length_in);
+    bool exchange_locked_ = false;
 };
 
 class SimulatedTextFile : public TextFile {
  public:
-    virtual ssize_t writeread(const char *data_out, unsigned int length_out, char *data_in, unsigned int length_in) override  {
+    virtual ssize_t writeread(const char* data_out, unsigned int length_out, char* data_in, unsigned int length_in) override {
         std::string key = data_out;
         std::string value = dict_[key];
         ssize_t len = std::min(length_in, static_cast<unsigned int>(value.size()));
         std::memcpy(data_in, value.c_str(), len);
         return len;
     }
+
  private:
-    std::map<std::string, std::string> dict_ = {{"cpu_frequency", "1000000000"}, {"error_mask", "0"}, {"log", "log end"}, 
-        {"fast log", "ok\ntimestamp,"}, {"messages_version", MOTOR_MESSAGES_VERSION}};
+    std::map<std::string, std::string> dict_ = {{"cpu_frequency", "1000000000"}, {"error_mask", "0"}, {"log", "log end"}, {"fast log", "ok\ntimestamp,"}, {"messages_version", MOTOR_MESSAGES_VERSION}};
     friend class SimulatedMotor;
 };
 
 class SysfsFile : public TextFile {
  public:
-    SysfsFile (std::string path) {
+    SysfsFile(std::string path) :
+        text_lock_("usb:" + path) {
+        // the kernel driver handles them
+        control_packets_ = false;
+        exchange_lock_ = &text_lock_;
+        flush_after_lock_ = false;
         path_ = path;
         fd_ = ::open(path_.c_str(), O_RDWR);
         if (fd_ < 0) {
@@ -73,23 +156,29 @@ class SysfsFile : public TextFile {
     virtual ~SysfsFile() override;
     virtual void flush() override {
         char c[64];
-        while(read(c, 64));
+        while (read(c, 64));
+        reopen_if_at_end();
     }
     // locked/blocked to one caller so that a read is a response to write
-    virtual ssize_t writeread(const char *data_out, unsigned int length_out, char *data_in, unsigned int length_in) override {
-        ::lseek(fd_, 0, SEEK_SET);
-        lockf(fd_, F_LOCK, 0);
-        auto retval = write(data_out, length_out);
-        if (retval >= 0) {
-            ::lseek(fd_, 0, SEEK_SET);
-            retval = read(data_in, length_in);
-        }
-        ::lseek(fd_, 0, SEEK_SET);
-        lockf(fd_, F_ULOCK, 0);
-        return retval;
+    virtual ssize_t writeread(const char* data_out, unsigned int length_out, char* data_in, unsigned int length_in) override {
+        return exchange(data_out, length_out, data_in, length_in);
     }
+
+ protected:
+    virtual ssize_t write_packet(const char* data, unsigned int length) override { return write(data, length); }
+    virtual ssize_t read_packet(char* data, unsigned int length, unsigned int /* more_timeout_ms */, bool /* continued */) override { return read(data, length); }
+    virtual void lock_exchange() override {
+        TextFile::lock_exchange();
+        ::lseek(fd_, 0, SEEK_SET);
+    }
+    virtual void unlock_exchange() override {
+        ::lseek(fd_, 0, SEEK_SET);
+        TextFile::unlock_exchange();
+        reopen_if_at_end();
+    }
+
  private:
-    virtual ssize_t read(char *data, unsigned int length) override {
+    virtual ssize_t read(char* data, unsigned int length) override {
         // sysfs file needs to closed and opened or lseek to beginning.
         ::lseek(fd_, 0, SEEK_SET);
         auto retval = ::read(fd_, data, length);
@@ -97,9 +186,16 @@ class SysfsFile : public TextFile {
         if (retval < 0) {
             throw RuntimeException("Sysfs read error " + std::to_string(errno) + ": " + strerror(errno));
         }
+        if (retval == 0) {
+            at_end_ = true;
+        }
         return retval;
     }
-    virtual ssize_t write(const char *data, unsigned int length) override {
+    // Only does something in a build with SYSFS_REOPEN_AFTER_EMPTY_READ (a cmake option,
+    // for Linux before 4.10 such as the Jetson Nano's 4.9), see motor.cpp.
+    void reopen_if_at_end();
+    bool at_end_ = false;
+    virtual ssize_t write(const char* data, unsigned int length) override {
         auto retval = ::write(fd_, data, length);
         if (retval < 0) {
             throw RuntimeException("Sysfs write error " + std::to_string(errno) + ": " + strerror(errno));
@@ -108,38 +204,35 @@ class SysfsFile : public TextFile {
     }
     std::string path_;
     int fd_;
+    NamedLock text_lock_;
 };
 
 class USBFile : public TextFile {
  public:
     // file fd should be opened already - it can only have one open reference
-    USBFile (int fd, uint8_t ep_num = 1) { 
+    USBFile(int fd, uint8_t ep_num = 1) :
+        text_lock_(lock_name(fd)) {
         ep_num_ = ep_num;
         fd_ = fd;
+        exchange_lock_ = &text_lock_;
+        flush_after_lock_ = false;
     }
     virtual ~USBFile() override;
     // locked/blocked to one caller so that a read is a response to write
-    virtual ssize_t writeread(const char *data_out, unsigned int length_out, char *data_in, unsigned int length_in) override {
-        ::lseek(fd_, 0, SEEK_SET);
-        lockf(fd_, F_LOCK, 0);
-        auto retval = write(data_out, length_out);
-        if (retval >= 0) {
-            ::lseek(fd_, 0, SEEK_SET);
-            retval = read(data_in, length_in);
-        }
-        ::lseek(fd_, 0, SEEK_SET);
-        lockf(fd_, F_ULOCK, 0);
-        return retval;
+    virtual ssize_t writeread(const char* data_out, unsigned int length_out, char* data_in, unsigned int length_in) override {
+        return exchange(data_out, length_out, data_in, length_in);
     }
     uint32_t timeout_ms_ = 100;
- private:
-    ssize_t read(char *data, unsigned int length) override { 
+
+ protected:
+    virtual ssize_t write_packet(const char* data, unsigned int length) override { return write(data, length); }
+    // 0 if nothing came in the time
+    virtual ssize_t read_packet(char* data, unsigned int length, unsigned int more_timeout_ms, bool /* continued */) override {
         struct usbdevfs_bulktransfer transfer = {
             .ep = ep_num_ | USB_DIR_IN,
             .len = length,
-            .timeout = timeout_ms_,
-            .data = data
-        };
+            .timeout = timeout_ms_ + more_timeout_ms,
+            .data = data};
 
         int retval = ::ioctl(fd_, USBDEVFS_BULK, &transfer);
         if (retval < 0) {
@@ -150,73 +243,20 @@ class USBFile : public TextFile {
             }
         }
         // retval is count received
-        // same parsing used in usb_rt_driver
-        if (retval > 1) {
-            if (data[0] == 0) {
-                // a control packet
-                if (data[1] == 1) {
-                    // timeout request
-                    if (retval == 8) {
-                        // timeout request
-                        // retriggers the read with the new timeout
-                        __u32 timeout_us = 0;
-                        timeout_us = data[4] | (data[5] << 8) | (data[6] << 16) | (data[7] << 24);
-                        transfer.timeout = timeout_ms_ + timeout_us / 1000;
-                        transfer.len = length;
-                        retval = ::ioctl(fd_, USBDEVFS_BULK, &transfer);
-                        if (retval < 0) {
-                            if (errno == ETIMEDOUT) {
-                                return 0;
-                            } else {
-                                throw RuntimeException("USB read error " + std::to_string(errno) + ": " + strerror(errno));
-                            }
-                        }
-                    }
-                } else if (data[1] == 2) {
-                    // long packet
-                    uint16_t total_length = (uint8_t) data[4] | (data[5] << 8);
-                    // todo: use packet_number
-                    // uint16_t packet_number = (uint8_t) data[6] | (data[7] << 8);
-                    const uint8_t header_size = 8;
-                    uint16_t total_count_received = retval - header_size;
-                    // std::cout << "long packet: " << total_length << " " << packet_number << " " << total_count_received << " " << length << std::endl;
-                    if (total_length > length) {
-                        // too long
-                        return -EINVAL;
-                    }
-                    memmove(data, data + header_size, total_count_received);
-                    while (total_length > total_count_received) {
-                        // assemble multiple packets
-                        char * data_ptr = data + total_count_received;
-                        transfer.data = data_ptr;
-                        retval = ::ioctl(fd_, USBDEVFS_BULK, &transfer);
-                        if (retval < 0) {
-                            if (errno == ETIMEDOUT) {
-                                return 0;
-                            } else {
-                                throw RuntimeException("USB read error " + std::to_string(errno) + ": " + strerror(errno));
-                            }
-                        }
-                        total_count_received += retval - header_size;
-                        memmove(data_ptr, data_ptr+header_size, retval-header_size);
-                        // ignoring packet_number
-                    }
-                    retval = total_count_received;
-                }
-            }
-        } // else always fall back to just returning the data
-
         return retval;
     }
-    virtual ssize_t write(const char *data, unsigned int length) override { 
+
+ private:
+    ssize_t read(char* data, unsigned int length) override { return read_response(data, length); }
+    virtual ssize_t write(const char* data, unsigned int length) override {
         char buf[64];
+        length = std::min(length, static_cast<unsigned int>(sizeof(buf)));
         std::memcpy(buf, data, length);
         struct usbdevfs_bulktransfer transfer = {
             .ep = ep_num_ | USB_DIR_OUT,
             .len = length,
             .timeout = timeout_ms_,
-            .data = buf
-        };
+            .data = buf};
 
         int retval = ::ioctl(fd_, USBDEVFS_BULK, &transfer);
         if (retval < 0) {
@@ -224,48 +264,59 @@ class USBFile : public TextFile {
         }
         return retval;
     }
+    // of the device that the descriptor is of
+    static std::string lock_name(int fd) {
+        struct stat st = {};
+        ::fstat(fd, &st);
+        return "usb:" + std::to_string(st.st_rdev);
+    }
     unsigned int ep_num_;
     int fd_;
+    NamedLock text_lock_;
 };
 
 class TextAPIItem {
  public:
-    TextAPIItem(TextFile *motor_txt, std::string name) : motor_txt_(motor_txt), name_(name) {}
+    TextAPIItem(TextFile* motor_txt, std::string name) :
+        motor_txt_(motor_txt),
+        name_(name) {}
 
     std::string set(std::string s) {
         std::string s2 = name_ + "=" + s;
-        char c[65];
-        auto nbytes = motor_txt_->writeread(s2.c_str(), s2.size(), c, 64);
+        // the answer has the value in it, so it is as long as the request
+        char c[MAX_API_LONG_DATA_SIZE + 1];
+        auto nbytes = motor_txt_->writeread(s2.c_str(), s2.size(), c, MAX_API_LONG_DATA_SIZE);
         if (nbytes < 0) {
             if (!no_throw_) {
                 throw RuntimeException("text api set error " + std::to_string(errno) + ": " + strerror(errno));
             } else {
                 return "";
-            } 
+            }
         }
         c[nbytes] = 0;
         return c;
     }
-    std::string get() const {     
-        char c[MAX_API_LONG_DATA_SIZE+1] = {};
+    std::string get() const {
+        char c[MAX_API_LONG_DATA_SIZE + 1] = {};
         auto nbytes = motor_txt_->writeread(name_.c_str(), name_.size(), c, MAX_API_LONG_DATA_SIZE);
         if (nbytes < 0) {
             if (!no_throw_) {
                 throw RuntimeException("text api get error " + std::to_string(errno) + ": " + strerror(errno));
             } else {
                 return "";
-            } 
+            }
         }
         c[nbytes] = 0;
-        
+
         return c;
     }
     void operator=(const std::string s) {
         set(s);
     }
     bool no_throw_ = true;
+
  private:
-    TextFile *motor_txt_;
+    TextFile* motor_txt_;
     std::string name_;
 };
 
@@ -278,77 +329,58 @@ inline double& operator<<(double& d, TextAPIItem const& item) {
     return d;
 }
 
-static int get_lock_pid(int fd, pid_t *pid) {
-    struct flock lock;
-    lock.l_type = F_WRLCK;
-    lock.l_start = 0;
-    lock.l_whence = 0;
-    lock.l_len = 0;
-    int err = ::fcntl(fd, F_GETLK, &lock);
-    if (err == 0) {
-        *pid = lock.l_pid;
-    }
-    return err;
-}
-
 class Motor : public MotorDescription {
  public:
-    enum MessagesCheck {NONE, MAJOR, MINOR};
+    enum MessagesCheck { NONE,
+                         MAJOR,
+                         MINOR };
     Motor() {}
     Motor(std::string dev_path);
     virtual ~Motor();
     virtual ssize_t read() { return ::read(fd_, &status_, sizeof(status_)); }
-    virtual ssize_t write() { if (!no_write_) {
+    virtual ssize_t write() {
+        if (!write_allowed()) {
+            return -1;
+        }
         return ::write(fd_, &command_, sizeof(command_));
-     } else {
-        std::cerr << "motor " + name() + " locked";
-        pid_t pid;
-        int err = get_lock_pid(fd_, &pid);
-        if (err == 0) {
-            std::cerr << " by process: " << pid;
-        }
-        std::cerr << ", not writeable" << std::endl;;
-        return -1;
-     } }
-    virtual int lock() { 
-        ::lseek(fd_, 0, SEEK_SET);
-        int err = lockf(fd_, F_TLOCK, 0); 
-        if (err) {
-            std::cerr << "error locking " + name();
-            pid_t pid;
-            int err2 = get_lock_pid(fd_, &pid);
-            if (err2 == 0) {
-                std::cerr << ", already locked by process: " << pid;
-            }
-            std::cerr << std::endl;
-        }
-        return err;
     }
-    virtual int set_nonblock() { nonblock_ = true;
-        return fcntl(fd_, F_SETFL, fd_flags_ | O_NONBLOCK); }
-    virtual int clear_nonblock() { nonblock_ = false;
-        return fcntl(fd_, F_SETFL, fd_flags_ & ~O_NONBLOCK); }
+    // 0 if this program now has the motor to itself for commands, for as long as it
+    // runs: write() of another program does nothing and says so. Reads and the text
+    // api are not kept from it.
+    virtual int lock();
+    virtual int set_nonblock() {
+        nonblock_ = true;
+        return fcntl(fd_, F_SETFL, fd_flags_ | O_NONBLOCK);
+    }
+    virtual int clear_nonblock() {
+        nonblock_ = false;
+        return fcntl(fd_, F_SETFL, fd_flags_ & ~O_NONBLOCK);
+    }
     virtual void set_cmd_status_req() { cmd_status_req_ = true; }
+    // false for a motor that was opened without asking it who it is (its name, versions,
+    // serial number, ...): those are empty, and its messages version cannot be checked.
+    bool identified() const { return identified_; }
     bool is_nonblocking() const { return nonblock_; }
-    virtual ssize_t aread() { int fcntl_error = fcntl(fd_, F_SETFL, fd_flags_ | O_NONBLOCK);
-			ssize_t read_error = read(); 
-            int fcntl_error2 = fcntl(fd_, F_SETFL, fd_flags_);
-            if (fcntl_error < 0 || fcntl_error2 < 0) {
-                std::cout << "Aread fcntl error" << std::endl;
+    virtual ssize_t aread() {
+        int fcntl_error = fcntl(fd_, F_SETFL, fd_flags_ | O_NONBLOCK);
+        ssize_t read_error = read();
+        int fcntl_error2 = fcntl(fd_, F_SETFL, fd_flags_);
+        if (fcntl_error < 0 || fcntl_error2 < 0) {
+            std::cout << "Aread fcntl error" << std::endl;
+        }
+        if (read_error != -1) {
+            std::cout << "Nonzero aread" << std::endl;
+        } else {
+            if (errno != EAGAIN) {
+                std::cout << "Aread error " << errno << std::endl;
             }
-            if (read_error != -1) {
-                std::cout << "Nonzero aread" << std::endl;
-            } else {
-                if (errno != EAGAIN) {
-                    std::cout << "Aread error " << errno << std::endl;
-                }
-            }
-            return read_error; }
-    virtual bool check_messages_version(MessagesCheck check = MAJOR) { 
+        }
+        return read_error;
+    }
+    virtual bool check_messages_version(MessagesCheck check = MAJOR) {
         if (check == MAJOR) {
             std::string realtime_messages_version = MOTOR_MESSAGES_VERSION;
-            return realtime_messages_version.substr(0, realtime_messages_version.find('.'))
-                == messages_version_.substr(0, messages_version_.find('.'));
+            return realtime_messages_version.substr(0, realtime_messages_version.find('.')) == messages_version_.substr(0, messages_version_.find('.'));
         } else if (check == MINOR) {
             return MOTOR_MESSAGES_VERSION == messages_version_;
         } else {
@@ -358,25 +390,33 @@ class Motor : public MotorDescription {
     virtual void set_timeout_ms(int timeout_ms);
     virtual int get_timeout_ms() const;
     // note will probably not be the final interface
-    TextAPIItem operator[](const std::string s) { TextAPIItem t(motor_txt_.get(), s); return t; }
+    TextAPIItem operator[](const std::string s) {
+        TextAPIItem t(motor_txt_.get(), s);
+        return t;
+    }
     int fd() const { return fd_; }
-    const Status * status() const { return &status_; }
-    Command * command() { return &command_; }
+    const Status* status() const { return &status_; }
+    Command* command() { return &command_; }
     TextFile* motor_text() { return motor_txt_.get(); }
     std::string get_fast_log();
     std::string get_fast_log2();
     std::string get_log();
     virtual std::vector<std::string> get_api_options();
     uint32_t get_cpu_frequency() { return std::stoi((*this)["cpu_frequency"].get()); }
+
  protected:
-    int open() { 
-        fd_ = ::open(dev_path_.c_str(), O_RDWR); 
-        if (lockf(fd_, F_TEST, 0)) {
-            no_write_ = true;
-        }
-        fd_flags_ = fcntl(fd_, F_GETFL); 
+    // The description, from the text api. all: also name, version and serial number.
+    // messages_version_needed: false, and nothing more is asked, if that is empty.
+    bool read_description(bool all = true, bool messages_version_needed = false);
+    int open() {
+        fd_ = ::open(dev_path_.c_str(), O_RDWR);
+        fd_flags_ = fcntl(fd_, F_GETFL);
         return fd_;
     }
+    // The lock of lock(), by the name of the device: a transport sets it.
+    void set_exclusive_lock(const std::string& device);
+    // false, and a line on stderr the first time, while another program has that lock
+    bool write_allowed();
     // Close only a descriptor this Motor actually opened.
     //
     // fd_ defaults to -1 rather than 0 because a Motor whose transport does not use the
@@ -400,8 +440,10 @@ class Motor : public MotorDescription {
     int fd_ = -1;
     int fd_flags_;
     bool nonblock_ = false;
-    bool no_write_ = false;
+    bool write_refused_ = false;
+    std::unique_ptr<NamedLock> exclusive_lock_;
     bool cmd_status_req_ = false;
+    bool identified_ = true;
     Status status_ = {};
     Command command_ = {};
     std::string attr_path_;
@@ -410,83 +452,84 @@ class Motor : public MotorDescription {
 
 class SimulatedMotor : public Motor {
  public:
-   SimulatedMotor(std::string name) { 
-       name_ = name;
-       fd_ = ::open("/dev/zero", O_RDONLY); // so that poll can see something
-       motor_txt_ = std::move(std::unique_ptr<SimulatedTextFile>(new SimulatedTextFile()));
-       clock_gettime(CLOCK_MONOTONIC, &last_time_);
-       board_name_ = "simulated";
-       config_ = "simulated";
-       messages_version_ = operator[]("messages_version").get();
+    SimulatedMotor(std::string name) {
+        name_ = name;
+        fd_ = ::open("/dev/zero", O_RDONLY); // so that poll can see something
+        motor_txt_ = std::move(std::unique_ptr<SimulatedTextFile>(new SimulatedTextFile()));
+        clock_gettime(CLOCK_MONOTONIC, &last_time_);
+        board_name_ = "simulated";
+        config_ = "simulated";
+        messages_version_ = operator[]("messages_version").get();
     }
-   virtual ~SimulatedMotor() override;
-   virtual ssize_t read() override {  
-       timespec time;
-       clock_gettime(CLOCK_MONOTONIC, &time);
-       double dt = clock_diff(time, last_time_);
-       status_.mcu_timestamp += dt*1e9;
-       last_time_ = time;
-       t_seconds_ += dt;
-       switch (active_command_.mode_desired) {
-           case VELOCITY:
-                status_.motor_position += velocity_*dt;
-                status_.joint_position = status_.motor_position/gear_ratio_;
+    virtual ~SimulatedMotor() override;
+    virtual ssize_t read() override {
+        timespec time;
+        clock_gettime(CLOCK_MONOTONIC, &time);
+        double dt = clock_diff(time, last_time_);
+        status_.mcu_timestamp += dt * 1e9;
+        last_time_ = time;
+        t_seconds_ += dt;
+        switch (active_command_.mode_desired) {
+            case VELOCITY:
+                status_.motor_position += velocity_ * dt;
+                status_.joint_position = status_.motor_position / gear_ratio_;
                 status_.motor_velocity = velocity_;
-                status_.joint_velocity = velocity_/gear_ratio_;
-                break;           
-           case CURRENT_TUNING:
-                status_.iq = active_command_.current_tuning.bias + 
-                    active_command_.current_tuning.amplitude*std::sin(active_command_.current_tuning.frequency*2*M_PI*t_seconds_);
-           case CURRENT:
-                status_.torque = kt_*gear_ratio_*status_.iq;
-                // intentional pass through
-           case TORQUE:
-                velocity_ += status_.torque/inertia_;
-                status_.motor_position += velocity_*dt;
-                status_.joint_position = status_.motor_position/gear_ratio_;
-                status_.motor_velocity = velocity_;
-                status_.joint_velocity = velocity_/gear_ratio_;
+                status_.joint_velocity = velocity_ / gear_ratio_;
                 break;
-       }
-       return sizeof(status_);
-   }
-   virtual ssize_t write() override {
-       status_.host_timestamp_received = command_.host_timestamp;
-       if (command_.mode_desired == POSITION || command_.mode_desired == CURRENT ||
-           command_.mode_desired == TORQUE) {
-           status_.iq = command_.current_desired;
-       } else {
-           status_.iq = 0;
-       }
-       switch (command_.mode_desired) {
-           case POSITION:
-               velocity_ = 0;
-               status_.motor_position = command_.position_desired;
-               status_.joint_position = command_.position_desired/gear_ratio_;
-               break;
-           case VELOCITY:
-               velocity_ = command_.velocity_desired;
-               //clock_gettime(CLOCK_MONOTONIC, &last_time_);
-               break;
-           case TORQUE:
-               status_.torque = command_.torque_desired;
-               break;
-           case CURRENT_TUNING:
-               break;
-           default:
-               break; 
-       }
-       active_command_ = command_;
-       return sizeof(command_); 
-   }
-   void set_gear_ratio(double gear_ratio) { gear_ratio_ = gear_ratio; }
-   virtual std::vector<std::string> get_api_options() override;
-   virtual void set_timeout_ms(int) override {}
-   virtual int get_timeout_ms() const override { return 0; }
+            case CURRENT_TUNING:
+                status_.iq = active_command_.current_tuning.bias +
+                             active_command_.current_tuning.amplitude * std::sin(active_command_.current_tuning.frequency * 2 * M_PI * t_seconds_);
+            case CURRENT:
+                status_.torque = kt_ * gear_ratio_ * status_.iq;
+                // intentional pass through
+            case TORQUE:
+                velocity_ += status_.torque / inertia_;
+                status_.motor_position += velocity_ * dt;
+                status_.joint_position = status_.motor_position / gear_ratio_;
+                status_.motor_velocity = velocity_;
+                status_.joint_velocity = velocity_ / gear_ratio_;
+                break;
+        }
+        return sizeof(status_);
+    }
+    virtual ssize_t write() override {
+        status_.host_timestamp_received = command_.host_timestamp;
+        if (command_.mode_desired == POSITION || command_.mode_desired == CURRENT ||
+            command_.mode_desired == TORQUE) {
+            status_.iq = command_.current_desired;
+        } else {
+            status_.iq = 0;
+        }
+        switch (command_.mode_desired) {
+            case POSITION:
+                velocity_ = 0;
+                status_.motor_position = command_.position_desired;
+                status_.joint_position = command_.position_desired / gear_ratio_;
+                break;
+            case VELOCITY:
+                velocity_ = command_.velocity_desired;
+                //clock_gettime(CLOCK_MONOTONIC, &last_time_);
+                break;
+            case TORQUE:
+                status_.torque = command_.torque_desired;
+                break;
+            case CURRENT_TUNING:
+                break;
+            default:
+                break;
+        }
+        active_command_ = command_;
+        return sizeof(command_);
+    }
+    void set_gear_ratio(double gear_ratio) { gear_ratio_ = gear_ratio; }
+    virtual std::vector<std::string> get_api_options() override;
+    virtual void set_timeout_ms(int) override {}
+    virtual int get_timeout_ms() const override { return 0; }
+
  private:
     // a - b in seconds
-    double clock_diff(timespec &a, timespec &b) {
-        return a.tv_sec - b.tv_sec + a.tv_nsec*1e-9 - b.tv_nsec*1e-9;
+    double clock_diff(timespec& a, timespec& b) {
+        return a.tv_sec - b.tv_sec + a.tv_nsec * 1e-9 - b.tv_nsec * 1e-9;
     }
     double gear_ratio_ = 1;
     double kt_ = 1;
@@ -499,21 +542,21 @@ class SimulatedMotor : public Motor {
 
 class UserSpaceMotor : public Motor {
  public:
-    UserSpaceMotor(std::string dev_path, uint8_t ep_num = 2) { 
+    UserSpaceMotor(std::string dev_path, uint8_t ep_num = 2) {
         ep_num_ = ep_num;
         aread_transfer_.endpoint |= ep_num;
         dev_path_ = dev_path;
-        struct udev *udev = udev_new();
+        struct udev* udev = udev_new();
         struct stat st;
         if (stat(dev_path.c_str(), &st) < 0) {
             throw RuntimeException("Motor stat error " + std::to_string(errno) + ": " + strerror(errno));
         }
-        struct udev_device *dev = udev_device_new_from_devnum(udev, 'c', st.st_rdev);
-        const char * sysname = udev_device_get_sysname(dev);
+        struct udev_device* dev = udev_device_new_from_devnum(udev, 'c', st.st_rdev);
+        const char* sysname = udev_device_get_sysname(dev);
 
         std::string interface_name = sysname;
         interface_name += ":1.0/interface";
-        const char * name = udev_device_get_sysattr_value(dev, interface_name.c_str());
+        const char* name = udev_device_get_sysattr_value(dev, interface_name.c_str());
         if (name != nullptr) {
             name_ = name;
         } else {
@@ -521,36 +564,28 @@ class UserSpaceMotor : public Motor {
         }
 
         // dev = udev_device_get_parent_with_subsystem_devtype(
-		//        dev,
-		//        "usb",
-		//        "usb_device");
-        serial_number_ = udev_device_get_sysattr_value(dev, "serial"); 
-        base_path_ = basename(const_cast<char *>(udev_device_get_syspath(dev)));
-        const char * version = udev_device_get_sysattr_value(dev, "configuration");
+        //        dev,
+        //        "usb",
+        //        "usb_device");
+        serial_number_ = udev_device_get_sysattr_value(dev, "serial");
+        base_path_ = basename(const_cast<char*>(udev_device_get_syspath(dev)));
+        const char* version = udev_device_get_sysattr_value(dev, "configuration");
         if (version != nullptr) {
             version_ = version;
         } else {
             version_ = "";
         }
         devnum_ = std::stoi(udev_device_get_sysattr_value(dev, "devnum"));
-        
+
         udev_device_unref(dev);
-        udev_unref(udev);  
+        udev_unref(udev);
         open();
+        set_exclusive_lock(dev_path_);
         motor_txt_ = std::move(std::unique_ptr<USBFile>(new USBFile(fd_, 1)));
 
-        messages_version_ = operator[]("messages_version").get();
-        board_name_ = operator[]("board_name").get();
-        board_rev_ = operator[]("board_rev").get();
-        board_num_ = operator[]("board_num").get();
-        config_ = operator[]("config").get();
+        read_description(false);
     }
     virtual ~UserSpaceMotor() override;
-    virtual int lock() override {
-        std::cerr << "Locking not supported on user space motor" << std::endl;
-        errno = 1;
-        return -1;
-    }
     virtual ssize_t read() override {
         int retval = -1;
         if (!aread_in_progress_) {
@@ -558,12 +593,11 @@ class UserSpaceMotor : public Motor {
                 .ep = static_cast<uint8_t>(ep_num_ | USB_DIR_IN),
                 .len = sizeof(status_),
                 .timeout = timeout_ms_,
-                .data = &status_
-            };
+                .data = &status_};
 
             retval = ::ioctl(fd_, USBDEVFS_BULK, &transfer);
         } else {
-            usbdevfs_urb *transfer =  nullptr;
+            usbdevfs_urb* transfer = nullptr;
             Timer t(10000000);
             do {
                 retval = ::ioctl(fd_, USBDEVFS_REAPURBNDELAY, &transfer);
@@ -578,7 +612,10 @@ class UserSpaceMotor : public Motor {
         }
         return retval;
     }
-    virtual ssize_t write() override { 
+    virtual ssize_t write() override {
+        if (!write_allowed()) {
+            return -1;
+        }
         struct usbdevfs_urb transfer = {
             .type = USBDEVFS_URB_TYPE_BULK,
             .endpoint = static_cast<uint8_t>(ep_num_ | USB_DIR_OUT),
@@ -604,13 +641,14 @@ class UserSpaceMotor : public Motor {
     }
     virtual void set_timeout_ms(int timeout_ms) override {
         timeout_ms_ = timeout_ms;
-        static_cast<USBFile *>(motor_txt_.get())->timeout_ms_ = timeout_ms;
+        static_cast<USBFile*>(motor_txt_.get())->timeout_ms_ = timeout_ms;
     }
     virtual int get_timeout_ms() const override { return timeout_ms_; }
+
  private:
     int open() {
         int retval = Motor::open();
-        struct usbdevfs_disconnect_claim claim = { 0, USBDEVFS_DISCONNECT_CLAIM_IF_DRIVER, "usb_rt" };
+        struct usbdevfs_disconnect_claim claim = {0, USBDEVFS_DISCONNECT_CLAIM_IF_DRIVER, "usb_rt"};
         int ioval = ::ioctl(fd_, USBDEVFS_DISCONNECT_CLAIM, &claim); // will take control from driver if one is installed
         if (ioval < 0) {
             throw RuntimeException("Motor open error " + std::to_string(errno) + ": " + strerror(errno));
@@ -619,11 +657,11 @@ class UserSpaceMotor : public Motor {
     }
     int close() {
         int interface_num = 0;
-        int ioval = ::ioctl(fd_, USBDEVFS_RELEASEINTERFACE, &interface_num); 
+        int ioval = ::ioctl(fd_, USBDEVFS_RELEASEINTERFACE, &interface_num);
         if (ioval < 0) {
             throw RuntimeException("Motor release interface error " + std::to_string(errno) + ": " + strerror(errno));
         }
-        struct usbdevfs_ioctl connect = { .ifno = 0, .ioctl_code=USBDEVFS_CONNECT };
+        struct usbdevfs_ioctl connect = {.ifno = 0, .ioctl_code = USBDEVFS_CONNECT};
         ioval = ::ioctl(fd_, USBDEVFS_IOCTL, &connect); // allow kernel driver to reconnect
         if (ioval < 0) {
             throw RuntimeException("Motor close error " + std::to_string(errno) + ": " + strerror(errno));
@@ -644,7 +682,7 @@ class UserSpaceMotor : public Motor {
     };
 };
 
-std::string &mode_color(ModeDesired mode);
+std::string& mode_color(ModeDesired mode);
 
 }  // namespace obot
 

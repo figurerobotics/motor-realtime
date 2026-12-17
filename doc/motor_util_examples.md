@@ -79,6 +79,12 @@ that output. The responses to commands below are all shown as if the command was
 run as `motor_util --no-list`, but `--no-list` was not shown below to reduced 
 clutter.
 
+With `--no-list`, motors that are given by address (`--can can0:5`, 
+`--eth-l2 eth0-MAC`, `--ips IP`) are also not asked for their name, versions and 
+serial number when they are opened, which makes the command faster. Their messages 
+version is then not checked, and a motor that is not there is only noticed when it 
+does not answer. Add `-c` to keep the questions and the check.
+
 ## Reading status
 By default at a frequency of 1000 Hz
 ```console
@@ -88,6 +94,63 @@ mcu_timestamp0, host_timestamp_received0, motor_position0, joint_position0, iq0,
  349382901, 0,  0.00000,  0.00000, -0.53306,  0.00000, 0, 0.00000, 349386072, 349369072, 
  ...
 ```
+The statuses are read by a realtime thread (`MotorThread`) and printed by the rest of 
+the program, so a slow terminal or file does not change when the motors are read. If 
+the printing falls about 100 statuses behind, the ones it did not get to are left out 
+and a message at the end says how many. 
+The thread asks for realtime scheduling (SCHED_FIFO) and locks its memory, for which 
+`motor_util` needs the capabilities described under [Trajectory](#trajectory). Without 
+them it says so and runs with ordinary scheduling. `--cpu` keeps the thread on one cpu, 
+see [Performance](#performance) for which. `--scheduler normal` is ordinary scheduling 
+by choice, and `--scheduler deadline` is SCHED_DEADLINE, which reads less often than 
+asked when the motors take a large part of the period to answer. 
+With deadline the thread may run for `--deadline-runtime` of each period, .9 if not 
+given. The kernel refuses a part that its cpus have no room for ("Device or resource 
+busy"), which happens in a cpuset of one slow cpu: `--deadline-runtime .5` fits there. 
+At a `--frequency` that the motors can't answer at, the reads follow each other as 
+fast as the answers come. 
+With `trajectory`, `read` prints the statuses that the trajectory thread reads: all of 
+them, or every few to come near `--frequency`.
+
+### More than one program on a CAN node
+A node answers a request for its status with a frame of the same CAN id as the 
+request. If two programs ask one node at the same time, a request can go out while 
+the node sends an answer: the two frames destroy each other and are sent again, and 
+a node that this happens to often enough leaves the bus until it is reset. 
+`motor_util` therefore takes turns with other programs, by a lock for each request 
+and the wait for its answer (also when it looks for the nodes). That costs a read a 
+few us. `--no-can-lock` leaves it out. A program that uses the library gets the lock 
+with `MotorCAN::set_lock_requests(true)`, and it only helps between programs that all 
+have it, of a version with the same lock.
+
+The lock is a System V semaphore (`ipcs -s` lists them, with keys that start `0x6f`), 
+which the programs get in the order they ask:
+- Two programs that both read as fast as the node answers (`--frequency` above what 
+the bus gives) get every other turn, and three every third.
+- The semaphore of a program that ends with it, however it ends, is free again. A 
+program that is stopped with it (ctrl-z) keeps it: another that does not get the lock 
+within 1 s says so and goes on without it.
+- There is no priority. A realtime program waits for the turn of each program that 
+asked before it, and for one with ordinary scheduling that a busy computer keeps off 
+its cpu while it has the lock.
+- Programs in a container share it with those outside only if the container has the 
+host's ipc namespace (`docker run --ipc=host`).
+- systemd removes the semaphores of a user whose last session ends (`RemoveIPC` in 
+`logind.conf`, yes unless set), also while a program of that user runs. A program whose 
+semaphore is gone makes it again.
+
+The text api has such a lock too, always, on every kind of connection: a request and 
+its answer are one program's at a time.
+- CAN and USB: a lock of its own, so a status read does not wait for a text request.
+- Ethernet: one lock for a node's text api and its status. Its firmware does not always 
+answer a status request that comes together with a text request.
+- UDP and UART: one lock for everything that is asked of a motor, which answers one 
+request at a time. Programs share a UART motor by it: each reads the port only for its 
+own exchange. (One program at a time could open a UART motor before.)
+
+`motor_util --lock` (`MotorManager::lock()`) keeps a motor to one program for commands, 
+as long as that program runs: the commands of another are not sent, and it says which 
+program has the lock. Reads and the text api stay open to all.
 
 ### Commonly used read options
 - -s,--timestamp-in-seconds   Report motor timestamp as seconds since start and unwrap
@@ -99,8 +162,8 @@ mcu_timestamp0, host_timestamp_received0, motor_position0, joint_position0, iq0,
 ### Reading to csv
 Using the `--csv` option above provides a csv readable format that is output to the 
 terminal. This can be redirected to a file, or printed and redirected to a file using 
-`tee`. Using tee is also sometimes helpful just in order to provide a buffer that prevents
-file writes from blocking the process.
+`tee`. A file that is slow to write no longer delays the reads, see above, but a buffer 
+like the one of `tee` still helps the printing to keep up.
 ```console
 $ motor_util read --csv > data.csv
 $ motor_util read --csv | tee data.csv
@@ -136,6 +199,28 @@ $ # current control chirp starting from 0 and increasing at 10 Hz/s
 $ motor_util set current_tuning --amplitude 1 --frequency 10 --mode chirp
 ```
 
+## Trajectory
+The tuning modes above generate the trajectory in the motor controller. The 
+`trajectory` command generates it on the host instead: it sends commands with the 
+position and the velocity of the trajectory at a fixed frequency, from a realtime 
+thread (`MotorThread`), until ctrl-c or `--duration`. The position is relative to 
+where each motor is at the start unless `--absolute` is given, and the last command 
+is to stay in place with zero velocity.
+The thread asks for realtime scheduling and locks its memory, which a user may only 
+do through the capabilities that the package sets on the installed `motor_util` 
+(`make setcap` for one in a build directory). Without them it says so and runs with 
+ordinary scheduling.
+```console
+$ # 1 rad, 2 Hz sine wave in position mode, commands at 1000 Hz
+$ motor_util trajectory --amplitude 1 --wave-frequency 2 --frequency 1000
+$ # log the statuses the thread reads while it runs, for 10 seconds
+$ motor_util trajectory --amplitude 1 --duration 10 read --csv > data.csv
+$ # noise with a flat spectrum from 1 to 50 Hz that stays within 0.2 rad
+$ motor_util trajectory --amplitude .2 --wave random --band 1 50
+$ # other modes and command fields come from set, which doesn't send by itself here
+$ motor_util set state --kp 10 --kd .1 trajectory --amplitude 1 --wave triangle
+```
+
 ## API
 There is also a separate communication channel over USB that is used for tuning 
 and debugging. It is referred to as the "text api" as it communicates using ASCII 
@@ -168,6 +253,9 @@ wl: 200.000000
 $ motor_util --set-api kp=2
 wl: kp set 2
 ```
+A request of more than a packet (64 bytes) is sent in several, up to the 
+1000 bytes that the firmware takes. Firmware from before this has no answer to it, and 
+`motor_util` says so.
 Api can also be read using `read --text`. This allows for reading one or more values. 
 Also the `log` is a special api variable that stores multiple log messages and is the 
 default variable when using `read --text`. Reading the log will continue to follow
@@ -236,6 +324,23 @@ Next pinning to a specific cpu core is also useful in that by default the proces
 will move between cores and cause some latency during that process
 ```console
 $ sudo taskset -c 11 chrt -f 99 motor_util read --read-write-statistics
+```
+The reads and writes are in a thread of `motor_util` that asks for SCHED_FIFO itself, 
+see [Reading status](#reading-status), and `--cpu 11` keeps that thread on a cpu as 
+`taskset` does the program here. Neither needs `sudo` if `motor_util` has its 
+capabilities.
+
+The cpu to choose is the one that handles the interrupt of the interface the motors 
+are on. Each read waits for the motors to answer, and the answer arrives as that 
+interrupt: a thread on another cpu is then woken on a cpu that has gone idle 
+meanwhile, which takes longer and not always the same time. With a motor on a PCI CAN 
+interface, 10000 reads per second were asked for: 3000 a second came unpinned, with 
+50 us of jitter, and 3300 with 10 to 20 us on the cpu of the interrupt.
+```console
+$ # the cpu that handles the interrupt of can0 (PCI), or see /proc/interrupts
+$ cat /proc/irq/$(cat /sys/class/net/can0/device/irq)/effective_affinity_list
+13
+$ motor_util --can can0 read --statistics --frequency 10000 --cpu 13
 ```
 It also may make sense to isolate that cpu core or your system so that other processes 
 can't run on it unless specifically requested to. This is done the the Linux 

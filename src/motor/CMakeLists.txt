@@ -1,8 +1,12 @@
 add_library(motor_manager motor_manager.cpp motor.cpp motor_ip.cpp motor_uart.cpp motor_uart_obot.cpp motor_can.cpp
             motor_eth_l2.cpp
-            realtime_thread.cpp motor_thread.cpp motor_app.cpp motor_util_fun.cpp terminal.cpp gdbserver.cpp)
+            realtime_thread.cpp motor_thread.cpp motor_app.cpp motor_util_fun.cpp terminal.cpp gdbserver.cpp
+            can_time_sync.cpp)
 target_link_libraries(motor_manager PUBLIC udev pthread cli11 obot-protocol)
 target_include_directories(motor_manager PUBLIC ${PROJECT_SOURCE_DIR}/include)
+if(SYSFS_REOPEN_AFTER_EMPTY_READ)
+    target_compile_definitions(motor_manager PRIVATE SYSFS_REOPEN_AFTER_EMPTY_READ)
+endif()
 set(MOTOR_MANAGER_PUBLIC_HEADERS 
     ${PROJECT_SOURCE_DIR}/include/motor_manager.h
     ${PROJECT_SOURCE_DIR}/include/motor_messages.h
@@ -39,7 +43,7 @@ install(TARGETS eth2vcan DESTINATION bin)
 
 if(BUILD_MOTOR_UTIL)
     add_executable(motor_util motor_util.cpp )
-    target_link_libraries(motor_util motor_manager json)
+    target_link_libraries(motor_util motor_manager json ${ATOMIC_LIBRARY})
     target_include_directories(motor_util PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/../../)
     install(TARGETS motor_util DESTINATION bin)
 
@@ -48,9 +52,11 @@ if(BUILD_MOTOR_UTIL)
     install(TARGETS motor_usbmon DESTINATION bin)
 endif()
 
+# As postinst.in does for the installed programs: raw sockets, and for motor_util
+# realtime scheduling and locked memory for its realtime threads
 add_custom_target(setcap
     COMMAND sudo setcap cap_net_raw+ep eth2vcan
-    COMMAND sudo setcap cap_net_raw+ep motor_util)
+    COMMAND sudo setcap cap_net_raw,cap_sys_nice,cap_ipc_lock+ep motor_util)
 add_dependencies(setcap eth2vcan motor_util)
 
 add_executable(motor_data_echo motor_data_echo.cpp)
